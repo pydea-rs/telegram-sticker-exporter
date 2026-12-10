@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified CLI app to export Telegram sticker sets and convert .tgs animations to media."""
+"""Unified CLI app to export Telegram sticker sets and convert .tgs animations to categorized media."""
 
 from __future__ import annotations
 
@@ -8,12 +8,15 @@ import gzip
 import json
 import math
 import os
+import shutil
+import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import cairo
 from PIL import Image, ImageDraw
@@ -29,6 +32,8 @@ except ImportError:  # pragma: no cover - optional if env var / --token is used
 
 
 API_BASE = "https://api.telegram.org"
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+T = TypeVar("T")
 
 
 def load_default_token() -> str:
@@ -42,7 +47,7 @@ def load_default_token() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Telegram Bot API sticker export
+# Step 1: Telegram Bot API sticker export with retries & categorization
 # ---------------------------------------------------------------------------
 
 
@@ -65,45 +70,84 @@ def extract_set_name(set_or_url: str) -> str:
     return value.strip("/")
 
 
+def retry_network_call(
+    action: Callable[[], T],
+    label: str,
+    max_attempts: int = 5,
+    base_delay: float = 1.0,
+) -> T:
+    """Run a network operation with exponential backoff on transient TLS/network errors."""
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return action()
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < max_attempts:
+                delay = base_delay * (2 ** (attempt - 1))
+                print(
+                    f"  [retry {attempt}/{max_attempts - 1}] {label} HTTP {exc.code}; waiting {delay:.1f}s...",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                last_exc = RuntimeError(f"{label} failed (HTTP {exc.code}): {body}")
+                continue
+            raise RuntimeError(f"{label} failed (HTTP {exc.code}): {body}") from exc
+        except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError) as exc:
+            if attempt < max_attempts:
+                delay = base_delay * (2 ** (attempt - 1))
+                print(
+                    f"  [retry {attempt}/{max_attempts - 1}] {label} network error ({exc}); waiting {delay:.1f}s...",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                last_exc = RuntimeError(f"Network error during {label}: {exc}")
+                continue
+            raise RuntimeError(f"Network error during {label}: {exc}") from exc
+
+    raise last_exc or RuntimeError(f"{label} failed after {max_attempts} attempts.")
+
+
 def api_get_json(token: str, method: str, params: dict[str, str]) -> dict[str, Any]:
     """Call a Telegram Bot API GET method and return its parsed 'result' payload."""
     query = urllib.parse.urlencode(params)
     url = f"{API_BASE}/bot{token}/{method}?{query}"
-    req = urllib.request.Request(url, method="GET")
-    try:
+
+    def _call() -> dict[str, Any]:
+        req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=30) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Telegram API {method} failed (HTTP {exc.code}): {body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error calling Telegram API {method}: {exc.reason}") from exc
+        if not payload.get("ok"):
+            description = payload.get("description", "Unknown API error")
+            raise RuntimeError(f"Telegram API {method} returned ok=false: {description}")
+        return payload["result"]
 
-    if not payload.get("ok"):
-        description = payload.get("description", "Unknown API error")
-        raise RuntimeError(f"Telegram API {method} returned ok=false: {description}")
-
-    return payload["result"]
+    return retry_network_call(_call, f"Telegram API {method}")
 
 
 def download_file(token: str, file_path: str, dest: Path) -> None:
-    """Download a file prepared by getFile to the destination path."""
+    """Download a file prepared by getFile atomically to the destination path."""
     encoded_path = urllib.parse.quote(file_path.lstrip("/"), safe="/")
     url = f"{API_BASE}/file/bot{token}/{encoded_path}"
-    req = urllib.request.Request(url, method="GET")
-    try:
+    tmp_dest = dest.with_name(f".{dest.name}.part")
+
+    def _download() -> None:
+        req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=60) as resp:
-            dest.write_bytes(resp.read())
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"File download failed (HTTP {exc.code}): {body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error downloading file {file_path}: {exc.reason}") from exc
+            data = resp.read()
+        tmp_dest.write_bytes(data)
+        tmp_dest.replace(dest)
+
+    try:
+        retry_network_call(_download, f"download {file_path}")
+    finally:
+        if tmp_dest.exists():
+            tmp_dest.unlink()
 
 
-def infer_extension(sticker: dict[str, Any], file_path: str) -> str:
+def infer_extension(sticker: dict[str, Any], file_path: str = "") -> str:
     """Determine the sticker file extension from Telegram's file_path or sticker flags."""
-    suffix = Path(file_path).suffix.lower()
+    suffix = Path(file_path).suffix.lower() if file_path else ""
     if suffix:
         return suffix
     if sticker.get("is_video"):
@@ -113,13 +157,38 @@ def infer_extension(sticker: dict[str, Any], file_path: str) -> str:
     return ".webp"
 
 
+def raw_category_subdir(ext: str, media_subdir: str = "media") -> tuple[str, str]:
+    """Return (category_name, relative_subdir) for a downloaded sticker file extension."""
+    ext = ext.lower()
+    if ext == ".tgs":
+        return "tgs", "tgs"
+    if ext in (".webm", ".mp4"):
+        return "video", f"{media_subdir}/videos"
+    if ext == ".gif":
+        return "gif", f"{media_subdir}/gifs"
+    return "image", f"{media_subdir}/images"
+
+
+def converted_category_subdir(fmt: str, media_subdir: str = "media") -> str:
+    """Return relative output subdirectory under pack_dir for a converted .tgs format."""
+    mapping = {
+        "gif": f"{media_subdir}/gifs",
+        "png": f"{media_subdir}/images",
+        "webp": f"{media_subdir}/webp",
+        "frames": f"{media_subdir}/frames",
+    }
+    return mapping.get(fmt, media_subdir)
+
+
 def export_sticker_set(
     token: str,
     set_name: str,
     output_root: Path,
+    media_subdir: str = "media",
     unpack_tgs: bool = False,
+    overwrite: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
-    """Fetch a sticker set and download all stickers plus metadata.json locally."""
+    """Fetch a sticker set and download all stickers into categorized folders + metadata.json."""
     sticker_set = api_get_json(token, "getStickerSet", {"name": set_name})
     stickers = sticker_set.get("stickers", [])
     if not stickers:
@@ -134,29 +203,57 @@ def export_sticker_set(
 
     for idx, sticker in enumerate(stickers, start=1):
         file_id = sticker["file_id"]
-        file_info = api_get_json(token, "getFile", {"file_id": file_id})
-        remote_path = file_info.get("file_path")
-        if not remote_path:
-            raise RuntimeError(f"getFile did not return a file_path for sticker #{idx} ({file_id}).")
-
-        ext = infer_extension(sticker, remote_path)
         unique_id = sticker.get("file_unique_id", f"item_{idx:03d}")
-        filename = f"{idx:03d}_{unique_id}{ext}"
-        dest_file = pack_dir / filename
+        predicted_ext = infer_extension(sticker)
+        category, rel_dir = raw_category_subdir(predicted_ext, media_subdir=media_subdir)
+        filename = f"{idx:03d}_{unique_id}{predicted_ext}"
+        dest_dir = pack_dir / rel_dir
+        dest_file = dest_dir / filename
+        legacy_flat_file = pack_dir / filename
 
-        download_file(token, remote_path, dest_file)
+        reused = False
+        if not overwrite:
+            if dest_file.is_file() and dest_file.stat().st_size > 0:
+                reused = True
+            elif legacy_flat_file.is_file() and legacy_flat_file.stat().st_size > 0:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(legacy_flat_file), str(dest_file))
+                reused = True
 
-        lottie_json_name: str | None = None
+        if reused:
+            ext = predicted_ext
+            status_verb = "Reused"
+        else:
+            file_info = api_get_json(token, "getFile", {"file_id": file_id})
+            remote_path = file_info.get("file_path")
+            if not remote_path:
+                raise RuntimeError(
+                    f"getFile did not return a file_path for sticker #{idx} ({file_id})."
+                )
+            ext = infer_extension(sticker, remote_path)
+            category, rel_dir = raw_category_subdir(ext, media_subdir=media_subdir)
+            filename = f"{idx:03d}_{unique_id}{ext}"
+            dest_dir = pack_dir / rel_dir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_file = dest_dir / filename
+            download_file(token, remote_path, dest_file)
+            status_verb = "Downloaded"
+
+        rel_file_path = str(dest_file.relative_to(pack_dir))
+        lottie_json_rel: str | None = None
         if unpack_tgs and ext == ".tgs":
-            lottie_json_name = f"{idx:03d}_{unique_id}.lottie.json"
-            (pack_dir / lottie_json_name).write_bytes(gzip.decompress(dest_file.read_bytes()))
+            lottie_json_path = dest_dir / f"{idx:03d}_{unique_id}.lottie.json"
+            lottie_json_path.write_bytes(gzip.decompress(dest_file.read_bytes()))
+            lottie_json_rel = str(lottie_json_path.relative_to(pack_dir))
 
+        media_files = [] if ext == ".tgs" else [rel_file_path]
         exported_items.append(
             {
                 "index": idx,
-                "file": filename,
-                "lottie_json": lottie_json_name,
-                "media_files": [],
+                "category": category,
+                "file": rel_file_path,
+                "lottie_json": lottie_json_rel,
+                "media_files": media_files,
                 "emoji": sticker.get("emoji"),
                 "type": sticker.get("type"),
                 "width": sticker.get("width"),
@@ -168,7 +265,7 @@ def export_sticker_set(
                 "file_size": sticker.get("file_size"),
             }
         )
-        print(f"  [{idx}/{total}] Downloaded {filename} ({sticker.get('emoji', '')})")
+        print(f"  [{idx}/{total}] {status_verb} {rel_file_path} ({sticker.get('emoji', '')})")
 
     metadata = {
         "name": sticker_set.get("name", set_name),
@@ -524,12 +621,14 @@ def rgba_to_gif_frame(img: Image.Image) -> Image.Image:
 
 def render_tgs_file(
     tgs_path: Path,
-    out_dir: Path,
+    pack_dir: Path,
     fmt: str = "gif",
+    media_subdir: str = "media",
     scale: float = 1.0,
     fps_override: float | None = None,
+    custom_out_dir: Path | None = None,
 ) -> list[Path]:
-    """Render one .tgs file to gif, webp, png, frames, or all formats."""
+    """Render one .tgs file into categorized media folder(s)."""
     doc = load_tgs(tgs_path)
     fr = float(doc.get("fr", 30.0))
     ip = float(doc.get("ip", 0.0))
@@ -546,12 +645,16 @@ def render_tgs_file(
     if not frames:
         frames.append(render_frame(doc, ip, scale=scale))
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     stem = tgs_path.stem
     outputs: list[Path] = []
 
+    def _dest_dir(sub_fmt: str) -> Path:
+        base = custom_out_dir if custom_out_dir is not None else pack_dir / converted_category_subdir(sub_fmt, media_subdir)
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
     if fmt in ("gif", "all"):
-        gif_path = out_dir / f"{stem}.gif"
+        gif_path = _dest_dir("gif") / f"{stem}.gif"
         gif_frames = [rgba_to_gif_frame(im) for im in frames]
         gif_frames[0].save(
             gif_path,
@@ -565,7 +668,7 @@ def render_tgs_file(
         outputs.append(gif_path)
 
     if fmt in ("webp", "all"):
-        webp_path = out_dir / f"{stem}.webp"
+        webp_path = _dest_dir("webp") / f"{stem}.webp"
         frames[0].save(
             webp_path,
             save_all=True,
@@ -576,12 +679,12 @@ def render_tgs_file(
         outputs.append(webp_path)
 
     if fmt in ("png", "all"):
-        png_path = out_dir / f"{stem}.png"
+        png_path = _dest_dir("png") / f"{stem}.png"
         frames[0].save(png_path)
         outputs.append(png_path)
 
     if fmt == "frames":
-        frames_dir = out_dir / stem
+        frames_dir = _dest_dir("frames") / stem
         frames_dir.mkdir(parents=True, exist_ok=True)
         for idx, im in enumerate(frames):
             fp = frames_dir / f"frame_{idx:03d}.png"
@@ -633,44 +736,73 @@ def generate_contact_sheets(
 # ---------------------------------------------------------------------------
 
 
+def find_tgs_files(pack_dir: Path) -> list[Path]:
+    """Find .tgs files in pack_dir/tgs/ or directly in pack_dir."""
+    tgs_dir = pack_dir / "tgs"
+    if tgs_dir.is_dir():
+        found = sorted(tgs_dir.glob("*.tgs"))
+        if found:
+            return found
+    return sorted(pack_dir.glob("*.tgs"))
+
+
 def convert_pack_tgs(
     pack_dir: Path,
-    media_dir: Path,
+    media_subdir: str,
     fmt: str,
     scale: float,
     fps_override: float | None,
     make_sheet: bool = False,
     metadata: dict[str, Any] | None = None,
+    custom_out_dir: Path | None = None,
 ) -> dict[str, list[Path]]:
-    """Convert all .tgs files in pack_dir into media_dir and update metadata if present."""
-    tgs_files = sorted(pack_dir.glob("*.tgs"))
+    """Convert all .tgs files in pack_dir into categorized media subfolders."""
+    tgs_files = find_tgs_files(pack_dir)
     if not tgs_files:
-        print("No .tgs files found to convert.")
+        print("  No .tgs files to convert (pack contains static/video stickers only).")
         return {}
 
     rendered_map: dict[str, list[Path]] = {}
     total = len(tgs_files)
     for idx, tgs_file in enumerate(tgs_files, start=1):
-        outs = render_tgs_file(tgs_file, media_dir, fmt=fmt, scale=scale, fps_override=fps_override)
+        outs = render_tgs_file(
+            tgs_path=tgs_file,
+            pack_dir=pack_dir,
+            fmt=fmt,
+            media_subdir=media_subdir,
+            scale=scale,
+            fps_override=fps_override,
+            custom_out_dir=custom_out_dir,
+        )
         rendered_map[tgs_file.name] = outs
-        label = outs[0].name if fmt != "frames" else f"{tgs_file.stem}/ ({len(outs)} frames)"
+        rel_outs = [
+            str(p.relative_to(pack_dir)) if p.is_relative_to(pack_dir) else p.name
+            for p in outs
+        ]
+        label = rel_outs[0] if fmt != "frames" else f"{tgs_file.stem}/ ({len(outs)} frames)"
         if fmt == "all":
-            label = ", ".join(p.name for p in outs)
+            label = ", ".join(rel_outs)
         print(f"  [{idx}/{total}] {tgs_file.name} -> {label}")
 
     if make_sheet:
-        sheets = generate_contact_sheets(tgs_files, media_dir)
+        sheet_dir = custom_out_dir if custom_out_dir is not None else pack_dir / media_subdir / "sheets"
+        sheets = generate_contact_sheets(tgs_files, sheet_dir)
         for sheet_path in sheets:
-            print(f"  Saved preview sheet: {sheet_path.name}")
+            print(f"  Saved preview sheet: {sheet_path.relative_to(pack_dir) if sheet_path.is_relative_to(pack_dir) else sheet_path}")
 
     if metadata is not None:
         for item in metadata.get("stickers", []):
-            outs = rendered_map.get(item.get("file", ""), [])
+            file_name = Path(str(item.get("file", ""))).name
+            outs = rendered_map.get(file_name, [])
             if outs:
                 item["media_files"] = [
                     str(p.relative_to(pack_dir)) if p.is_relative_to(pack_dir) else str(p)
                     for p in outs
                 ]
+                if fmt == "gif":
+                    item["category"] = "gif"
+                elif fmt == "png":
+                    item["category"] = "image"
         write_metadata(pack_dir, metadata)
 
     return rendered_map
@@ -683,12 +815,19 @@ def remove_tgs_files(
 ) -> int:
     """Remove .tgs (and optional .lottie.json) files after conversion, updating metadata."""
     removed = 0
-    for tgs_file in sorted(pack_dir.glob("*.tgs")):
+    for tgs_file in find_tgs_files(pack_dir):
         tgs_file.unlink()
         removed += 1
+
     if remove_unpacked_json:
-        for json_file in sorted(pack_dir.glob("*.lottie.json")):
-            json_file.unlink()
+        for search_dir in (pack_dir / "tgs", pack_dir):
+            if search_dir.is_dir():
+                for json_file in sorted(search_dir.glob("*.lottie.json")):
+                    json_file.unlink()
+
+    tgs_dir = pack_dir / "tgs"
+    if tgs_dir.is_dir() and not any(tgs_dir.iterdir()):
+        tgs_dir.rmdir()
 
     if metadata is not None:
         for item in metadata.get("stickers", []):
@@ -705,8 +844,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
         description=(
-            "Export a Telegram sticker pack (.tgs/.webp/.webm) and convert .tgs stickers "
-            "into standard media files (.gif/.webp/.png)."
+            "Export Telegram sticker packs into categorized folders "
+            "(tgs/, media/gifs/, media/images/, media/videos/) and convert .tgs to media."
         )
     )
     parser.add_argument(
@@ -732,7 +871,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--media-subdir",
         default="media",
-        help="Subdirectory inside the pack folder for converted media (default: media).",
+        help="Subdirectory inside each pack folder for converted/image media (default: media).",
     )
     parser.add_argument(
         "-f",
@@ -762,6 +901,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--sheet",
         action="store_true",
         help="Also generate PNG contact sheet preview(s) of all .tgs stickers.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Re-download stickers even if they already exist locally.",
     )
 
     cleanup_group = parser.add_mutually_exclusive_group()
@@ -801,37 +945,45 @@ def run_convert_only(args: argparse.Namespace) -> int:
     total_steps = 2 if args.remove_tgs else 1
 
     if target_path.is_file():
-        media_dir = args.out if args.out != Path("stickers") else target_path.parent / args.media_subdir
+        custom_out = args.out if args.out != Path("stickers") else target_path.parent / args.media_subdir
         print(f"[Step 1/{total_steps}] Converting {target_path.name} to {args.format}...")
         outs = render_tgs_file(
-            target_path, media_dir, fmt=args.format, scale=args.scale, fps_override=args.fps
+            tgs_path=target_path,
+            pack_dir=target_path.parent,
+            fmt=args.format,
+            media_subdir=args.media_subdir,
+            scale=args.scale,
+            fps_override=args.fps,
+            custom_out_dir=custom_out,
         )
         if args.remove_tgs and target_path.suffix.lower() == ".tgs":
             print(f"[Step 2/{total_steps}] Removing source .tgs file...")
             target_path.unlink()
-        print(f"Done! Saved {', '.join(p.name for p in outs)} in {media_dir.resolve()}")
+        print(f"Done! Saved {', '.join(p.name for p in outs)} in {custom_out.resolve()}")
         return 0
 
     pack_dir = target_path
-    media_dir = args.out if args.out != Path("stickers") else pack_dir / args.media_subdir
+    custom_out = args.out if args.out != Path("stickers") else None
     meta_path = pack_dir / "metadata.json"
     metadata = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
 
     print(f"[Step 1/{total_steps}] Converting .tgs stickers in {pack_dir} to {args.format}...")
     convert_pack_tgs(
         pack_dir=pack_dir,
-        media_dir=media_dir,
+        media_subdir=args.media_subdir,
         fmt=args.format,
         scale=args.scale,
         fps_override=args.fps,
         make_sheet=args.sheet,
         metadata=metadata,
+        custom_out_dir=custom_out,
     )
     if args.remove_tgs:
         print(f"[Step 2/{total_steps}] Removing source .tgs files...")
         removed = remove_tgs_files(pack_dir, metadata=metadata)
         print(f"  Removed {removed} .tgs file(s).")
-    print(f"Done! Media saved to: {media_dir.resolve()}")
+    out_label = custom_out if custom_out is not None else pack_dir / args.media_subdir
+    print(f"Done! Media saved to: {out_label.resolve()}")
     return 0
 
 
@@ -858,18 +1010,19 @@ def main(argv: list[str] | None = None) -> int:
             token=args.token,
             set_name=set_name,
             output_root=args.out,
+            media_subdir=args.media_subdir,
             unpack_tgs=args.unpack_tgs,
+            overwrite=args.overwrite,
         )
 
         if args.tgs_only:
             print(f"Done! Exported raw stickers to: {pack_dir.resolve()}")
             return 0
 
-        media_dir = pack_dir / args.media_subdir
         print(f"[Step 2/{total_steps}] Converting .tgs stickers to {args.format}...")
         convert_pack_tgs(
             pack_dir=pack_dir,
-            media_dir=media_dir,
+            media_subdir=args.media_subdir,
             fmt=args.format,
             scale=args.scale,
             fps_override=args.fps,
